@@ -7,7 +7,7 @@ import subprocess
 import urllib.request
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from bonecta.analyzer import classify_orientation, classify_size_tier
 from bonecta.embed_thumbnails import resolve_youtube_thumbnail
@@ -44,7 +44,61 @@ def _download_file(url: str, dest: Path) -> bool:
         return False
 
 
+MAX_IMAGE_DIM = 2160
+
+
+def _has_alpha_channel(img: Image.Image) -> bool:
+    if img.mode in ("RGBA", "LA", "PA"):
+        return True
+    if img.mode == "P" and "transparency" in img.info:
+        return True
+    return False
+
+
+def _normalize_image_file(local: Path, max_dim: int = MAX_IMAGE_DIM) -> None:
+    """EXIF回転補正・透過背景の白合成・極端な高解像度縮小を行い、必要に応じて上書き保存する。"""
+    try:
+        with Image.open(local) as img:
+            exif = img.getexif()
+            orientation = exif.get(274) if exif else None  # 274 = Orientation
+            needs_exif = bool(orientation and orientation != 1)
+            needs_alpha = _has_alpha_channel(img)
+            w, h = img.size
+            needs_resize = max(w, h) > max_dim
+            if not (needs_exif or needs_alpha or needs_resize):
+                return
+
+            fmt = (img.format or "").upper()
+            if not fmt:
+                ext = local.suffix.lower()
+                fmt = "PNG" if ext == ".png" else "WEBP" if ext == ".webp" else "JPEG"
+
+            work = ImageOps.exif_transpose(img) if needs_exif else img.copy()
+
+            if _has_alpha_channel(work):
+                rgba = work.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[3])
+                work = bg
+
+            if max(work.size) > max_dim:
+                scale = max_dim / max(work.size)
+                new_w = max(2, int(round(work.width * scale)))
+                new_h = max(2, int(round(work.height * scale)))
+                work = work.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+            if fmt == "JPEG" and work.mode not in ("RGB", "L"):
+                work = work.convert("RGB")
+            save_kwargs: dict = {"format": fmt}
+            if fmt == "JPEG":
+                save_kwargs["quality"] = 95
+            work.save(local, **save_kwargs)
+    except Exception:
+        pass
+
+
 def _image_spec_from_file(local: Path, spec: dict) -> dict:
+    _normalize_image_file(local)
     try:
         with Image.open(local) as img:
             w, h = img.size
@@ -111,6 +165,7 @@ def download_politician_portrait(post: ScrapedPost, media_dir: Path) -> Path | N
     try:
         with Image.open(local) as img:
             img.verify()
+        _normalize_image_file(local)
         return local
     except Exception:
         local.unlink(missing_ok=True)

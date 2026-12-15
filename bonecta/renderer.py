@@ -4,6 +4,7 @@ import json
 import subprocess
 from pathlib import Path
 
+from bonecta.diary_layout import render_diary_video, should_use_diary_layout
 from bonecta.fonts import get_font_path
 from bonecta.models import MediaAsset, MediaKind, Orientation, SizeTier, TimelineSegment, VideoPlan
 from bonecta.overlays import PAGE_BG, PAGE_BG_WASH_ALPHA, render_end_card_frame, render_overlays
@@ -23,16 +24,34 @@ CROP_CLOSE_SCALE = 1.14
 CROP_SHIFT_SCALE = 1.12
 CROP_SHIFT_RATIO = 0.72  # 0=左端寄り, 1=右端寄り, 0.5=中央
 
+# 画像フィット・見切れ防止
+FG_MAX_HEIGHT = 1560  # 前景画像の最大高さ（上下余白・バッジ/テロップとの重なり余裕を確保）
+FULLSCREEN_PORTRAIT_MIN_RATIO = 0.48  # これより極端に細長いスクショ等は上下見切れ防止のため全体表示
+FULLSCREEN_PORTRAIT_MAX_RATIO = 0.69  # 9:16〜2:3 一眼縦は全画面（3:4・4:5 はぼかし背景で全体表示）
 
-def _page_bg_tint_filter() -> str:
-    """ぼかし背景だけに選挙ドットコム同系色を薄く乗せる。"""
+
+def _page_bg_tint_filter(theme_color: str = "") -> str:
+    """ぼかし背景に同系色を薄く乗せる（テーマカラー指定時は緑ベージュではなくその色の淡色トーンにする）。"""
+    raw = theme_color.strip().lstrip("#")
+    if len(raw) == 6:
+        try:
+            tr = int(raw[0:2], 16)
+            tg = int(raw[2:4], 16)
+            tb = int(raw[4:6], 16)
+            # 白82% + テーマカラー18% の上品なペールトーン
+            r = int(255 * 0.82 + tr * 0.18)
+            g = int(255 * 0.82 + tg * 0.18)
+            b = int(255 * 0.82 + tb * 0.18)
+            return f"drawbox=x=0:y=0:w=iw:h=ih:color=0x{r:02X}{g:02X}{b:02X}@0.360:t=fill"
+        except ValueError:
+            pass
     r, g, b = PAGE_BG
     a = PAGE_BG_WASH_ALPHA / 255.0
     return f"drawbox=x=0:y=0:w=iw:h=ih:color=0x{r:02X}{g:02X}{b:02X}@{a:.3f}:t=fill"
 
 
-def _pillarbox_overlay(fg_scale: str, bg_chain: str) -> str:
-    tint = _page_bg_tint_filter()
+def _pillarbox_overlay(fg_scale: str, bg_chain: str, theme_color: str = "") -> str:
+    tint = _page_bg_tint_filter(theme_color)
     return (
         f"split[bg][fg];"
         f"[bg]{bg_chain},{tint}[bgbl];"
@@ -123,12 +142,27 @@ def _transition_zoom_filter(dur: float) -> str:
 
 def _foreground_scale(asset: MediaAsset, preset: str = "default") -> str:
     if preset == "wide":
-        if asset.size_tier == SizeTier.SMALL:
-            return "scale=760:-1"
-        return "scale=880:-1"
-    if asset.size_tier == SizeTier.SMALL:
-        return "scale=900:-1"
-    return f"scale={WIDTH}:-1"
+        max_w = 760 if asset.size_tier == SizeTier.SMALL else 880
+    elif asset.size_tier == SizeTier.SMALL:
+        max_w = 900
+    else:
+        max_w = WIDTH
+    return (
+        f"scale=w={max_w}:h={FG_MAX_HEIGHT}:"
+        f"force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1"
+    )
+
+
+def _is_fullscreen_portrait(asset: MediaAsset) -> bool:
+    if asset.orientation != Orientation.PORTRAIT or asset.needs_blur_background:
+        return False
+    # ポートレート代替（画像なしブログ等）は従来レイアウトを維持し、ブログ画像のみ 9:16〜2:3 に限定する
+    if asset.kind != MediaKind.IMAGE:
+        return True
+    if asset.width and asset.height:
+        ratio = asset.width / asset.height
+        return FULLSCREEN_PORTRAIT_MIN_RATIO <= ratio <= FULLSCREEN_PORTRAIT_MAX_RATIO
+    return True
 
 
 def _build_image_vf(
@@ -137,12 +171,14 @@ def _build_image_vf(
     transition_zoom: bool = False,
     blur_bg_motion: str = "none",
     crop_preset: str = "default",
+    theme_color: str = "",
 ) -> str:
     preset = crop_preset or "default"
-    if asset.orientation == Orientation.PORTRAIT and not asset.needs_blur_background:
+    is_fullscreen = _is_fullscreen_portrait(asset)
+    if is_fullscreen:
         base = (
             f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
-            f"crop={WIDTH}:{HEIGHT}"
+            f"crop={WIDTH}:{HEIGHT},setsar=1"
         )
     else:
         fg_scale = _foreground_scale(asset, preset)
@@ -152,11 +188,14 @@ def _build_image_vf(
             bg_chain = _rotate_blur_bg_chain(dur)
         else:
             bg_chain = _static_blur_bg_chain()
-        base = _pillarbox_overlay(fg_scale, bg_chain)
+        base = _pillarbox_overlay(fg_scale, bg_chain, theme_color)
 
-    crop = _static_crop_filter(preset)
-    if crop:
-        base = f"{base},{crop}"
+    # ぼかし背景付きブログ画像(IMAGE)では「wide(880px) -> close(1080px)」でサイズ変化させ、1.14倍の端切り落としを行わない
+    # ポートレート代替(THUMBNAIL / EMBED_THUMBNAIL)は従来の close(1.14倍) レイアウトを維持する
+    if is_fullscreen or preset in ("left", "right") or asset.kind != MediaKind.IMAGE:
+        crop = _static_crop_filter(preset)
+        if crop:
+            base = f"{base},{crop}"
 
     if transition_zoom:
         return f"{base},{_transition_zoom_filter(dur)}"
@@ -231,7 +270,7 @@ def _render_end_card_segment(seg: TimelineSegment, frame_path: Path, work_dir: P
     return out
 
 
-def _render_segment(seg: TimelineSegment, index: int, work_dir: Path) -> Path:
+def _render_segment(seg: TimelineSegment, index: int, work_dir: Path, theme_color: str = "") -> Path:
     out = work_dir / f"seg_{index:02d}.mp4"
     asset = seg.asset
     dur = _segment_raw_duration(seg)
@@ -272,7 +311,7 @@ def _render_segment(seg: TimelineSegment, index: int, work_dir: Path) -> Path:
 
     if asset.is_image:
         vf = _build_image_vf(
-            asset, dur, seg.transition_zoom, seg.blur_bg_motion, seg.crop_preset
+            asset, dur, seg.transition_zoom, seg.blur_bg_motion, seg.crop_preset, theme_color
         )
         _run(
             [
@@ -309,7 +348,7 @@ def _render_segment(seg: TimelineSegment, index: int, work_dir: Path) -> Path:
             f"crop={WIDTH}:{HEIGHT},fps={FPS}"
         )
     else:
-        tint = _page_bg_tint_filter()
+        tint = _page_bg_tint_filter(theme_color)
         vf = (
             f"split[bg][fg];"
             f"[bg]scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
@@ -490,10 +529,14 @@ def _mix_bgm(
 
 
 def build_ffmpeg_command(plan: VideoPlan, output_path: Path, font_path: str = DEFAULT_FONT) -> dict:
+    use_diary = should_use_diary_layout(plan)
     steps = []
     for i, seg in enumerate(plan.segments):
         asset = seg.asset
-        layout = "full" if asset.orientation == Orientation.PORTRAIT else "blur_pillarbox"
+        if use_diary and asset.kind != MediaKind.END_CARD:
+            layout = "diary_card"
+        else:
+            layout = "full" if asset.orientation == Orientation.PORTRAIT else "blur_pillarbox"
         steps.append(
             {
                 "step": f"segment_{i}",
@@ -518,8 +561,25 @@ def build_ffmpeg_command(plan: VideoPlan, output_path: Path, font_path: str = DE
         }
     )
     steps.append({"step": "end_card", "duration": plan.end_card_duration})
+    op_video_path = getattr(plan, "op_video_path", None)
+    ed_video_path = getattr(plan, "ed_video_path", None)
+    if op_video_path or ed_video_path:
+        steps.append(
+            {
+                "step": "op_ed_concat",
+                "op_video": str(op_video_path) if op_video_path else None,
+                "ed_video": str(ed_video_path) if ed_video_path else None,
+            }
+        )
     steps.append({"step": "encode", "output": str(output_path), "resolution": f"{WIDTH}x{HEIGHT}"})
-    return {"pattern_blocked": plan.blocked, "steps": steps}
+    return {
+        "pattern_blocked": plan.blocked,
+        "skip_render": plan.skip_render,
+        "skip_reason": plan.skip_reason,
+        "telop_source": plan.telop_source,
+        "youtube_title": plan.youtube_title,
+        "steps": steps,
+    }
 
 
 def render_video(
@@ -541,23 +601,52 @@ def render_video(
     if plan.blocked:
         return _render_warning(plan, output_path, font_path)
 
+    if plan.skip_render:
+        return output_path
+
     if dry_run:
         return output_path
 
-    end_frame = render_end_card_frame(plan, work_dir)
+    op_video_path = getattr(plan, "op_video_path", None)
+    ed_video_path = getattr(plan, "ed_video_path", None)
+    theme_color = getattr(plan, "theme_color", "")
+    has_op_ed = bool(
+        (op_video_path and op_video_path.exists())
+        or (ed_video_path and ed_video_path.exists())
+    )
+    main_out = (work_dir / "main_body.mp4") if has_op_ed else output_path
 
-    segment_files: list[Path] = []
-    content_segments: list[TimelineSegment] = []
-    for i, seg in enumerate(plan.segments):
-        if seg.asset.kind == MediaKind.END_CARD:
-            segment_files.append(_render_end_card_segment(seg, end_frame, work_dir))
-        else:
-            segment_files.append(_render_segment(seg, i, work_dir))
-        content_segments.append(seg)
+    if should_use_diary_layout(plan):
+        render_diary_video(plan, main_out, work_dir)
+    else:
+        has_end_seg = any(s.asset.kind == MediaKind.END_CARD for s in plan.segments)
+        end_frame = render_end_card_frame(plan, work_dir) if has_end_seg else None
 
-    merged = _xfade_segments(segment_files, content_segments, work_dir)
-    wm_path, telop_paths = render_overlays(plan, work_dir)
-    _mix_bgm(merged, plan, output_path, wm_path, telop_paths)
+        segment_files: list[Path] = []
+        content_segments: list[TimelineSegment] = []
+        for i, seg in enumerate(plan.segments):
+            if seg.asset.kind == MediaKind.END_CARD:
+                assert end_frame is not None
+                segment_files.append(_render_end_card_segment(seg, end_frame, work_dir))
+            else:
+                segment_files.append(_render_segment(seg, i, work_dir, theme_color))
+            content_segments.append(seg)
+
+        merged = _xfade_segments(segment_files, content_segments, work_dir)
+        wm_path, telop_paths = render_overlays(plan, work_dir)
+        _mix_bgm(merged, plan, main_out, wm_path, telop_paths)
+
+    if has_op_ed:
+        from bonecta.oped import concat_op_main_ed
+
+        concat_op_main_ed(
+            main_out,
+            output_path,
+            op_video=op_video_path,
+            ed_video=ed_video_path,
+            work_dir=work_dir / "oped",
+            transition=getattr(plan, "oped_transition", "fade") or "fade",
+        )
     return output_path
 
 
