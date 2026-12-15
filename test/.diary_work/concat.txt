@@ -1,0 +1,11 @@
+file '/Users/hatakeyamaichi-ni.jp/dev/myproject/move/test/.diary_work/frame_00.png'
+duration 4
+file '/Users/hatakeyamaichi-ni.jp/dev/myproject/move/test/.diary_work/frame_01.png'
+duration 4
+file '/Users/hatakeyamaichi-ni.jp/dev/myproject/move/test/.diary_work/frame_02.png'
+duration 4
+file '/Users/hatakeyamaichi-ni.jp/dev/myproject/move/test/.diary_work/frame_03.png'
+duration 4
+file '/Users/hatakeyamaichi-ni.jp/dev/myproject/move/test/.diary_work/frame_04.png'
+duration 4
+file '/Users/hatakeyamaichi-ni.jp/dev/myproject/move/test/.diary_work/frame_04.png'
